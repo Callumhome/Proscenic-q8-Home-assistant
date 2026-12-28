@@ -26,7 +26,10 @@ ACCESS_ID    = _get("TUYA_ACCESS_ID",     "access_id")
 ACCESS_SECRET = _get("TUYA_ACCESS_SECRET", "access_secret")
 USERNAME     = _get("TUYA_USERNAME",      "username")
 PASSWORD     = _get("TUYA_PASSWORD",      "password")
-COUNTRY_CODE = _get("TUYA_COUNTRY_CODE",  "country_code",  default="")
+# NOTE: this is the Tuya cloud authorised-login country code, not the
+# Smart Life registration country. EU linked accounts commonly need 39
+# here even when the mobile country code is different (e.g. 44).
+COUNTRY_CODE = _get("TUYA_COUNTRY_CODE",  "country_code",  default="39")
 SCHEMA       = _get("TUYA_SCHEMA",        "schema",        default="smartlife")
 # Country code the Smart Life account was registered with (e.g. 44 for the
 # UK). Only needed to fetch the local key / P2P password from Tuya's mobile

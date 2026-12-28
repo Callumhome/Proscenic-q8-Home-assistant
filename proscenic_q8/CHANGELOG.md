@@ -1,5 +1,12 @@
 # Proscenic Q8 Controller changelog
 
+## 1.0.34
+
+- Restore `tuya_country_code` default `39`: the Tuya cloud
+  authorised-login country code is not the Smart Life registration
+  country, and EU linked accounts commonly require 39 (using the
+  registration country returns "permission deny").
+
 ## 1.0.33
 
 - Live map over the Tuya P2P LAN protocol with auto-start while

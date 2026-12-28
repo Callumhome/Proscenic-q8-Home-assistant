@@ -57,7 +57,7 @@ nothing for this model. It provides:
 | `tuya_username` / `tuya_password` | Smart Life app login |
 | `tuya_device_id` | The Q8's device ID (Tuya IoT Platform → Devices, or Smart Life → device info) |
 | `tuya_endpoint` | Regional endpoint, e.g. EU `https://openapi.tuyaeu.com`, US `https://openapi.tuyaus.com` |
-| `tuya_country_code` | Country code for the cloud login (your account's) |
+| `tuya_country_code` | Cloud authorised-login country code. Leave at `39` for EU Smart Life linked accounts unless login fails — this is **not** your registration country (that is `tuya_mobile_country_code`) |
 | `tuya_schema` | Usually `smartlife` |
 | `tuya_mobile_country_code` | Country code your Smart Life account was registered with, e.g. `44` |
 | `tuya_device_ip` | The robot's LAN IP |
