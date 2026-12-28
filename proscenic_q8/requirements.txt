@@ -1,0 +1,9 @@
+fastapi==0.109.1
+uvicorn==0.27.0
+python-dotenv==1.2.2
+tuya-iot-py-sdk==0.6.6
+lz4==4.3.3
+Pillow==10.4.0
+tuya-mobile==1.2.0
+tinytuya==1.22.0
+cryptography==51.0.1

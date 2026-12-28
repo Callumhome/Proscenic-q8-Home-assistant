@@ -1,0 +1,46 @@
+name: "Proscenic Q8 Controller"
+version: "1.0.33"
+slug: "proscenic_q8_controller"
+description: "Control the Proscenic Q8 vacuum through the Tuya cloud API."
+url: "https://github.com/Callumhome/Proscenic-q8-Home-assistant"
+startup: services
+boot: auto
+init: false
+arch:
+  - amd64
+ports:
+  8111/tcp: 8111
+ports_description:
+  8111/tcp: "Private robot control API"
+options:
+  tuya_access_id: ""
+  tuya_access_secret: ""
+  tuya_username: ""
+  tuya_password: ""
+  tuya_device_id: ""
+  tuya_endpoint: "https://openapi.tuyaeu.com"
+  tuya_country_code: ""
+  tuya_schema: "smartlife"
+  tuya_mobile_country_code: ""
+  tuya_device_ip: ""
+  tuya_local_version: "3.3"
+  live_map_udp_port: 0
+  live_map_auto_start: true
+  room_labels: ""
+  room_ids: "1,2,3,5"
+schema:
+  tuya_access_id: str
+  tuya_access_secret: password
+  tuya_username: str
+  tuya_password: password
+  tuya_device_id: str
+  tuya_endpoint: str
+  tuya_country_code: str
+  tuya_schema: str
+  tuya_mobile_country_code: str
+  tuya_device_ip: str
+  tuya_local_version: str
+  live_map_udp_port: int
+  live_map_auto_start: bool
+  room_labels: str
+  room_ids: str
