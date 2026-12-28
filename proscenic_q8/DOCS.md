@@ -69,13 +69,16 @@ Endpoints:
    with per-file size/age/count and `last_error` naming the failing stage.
    An ICE timeout almost always means the UDP rules above are missing.
 3. `GET http://<add-on-host>:8111/robot/map/live-render` — PNG of the
-   latest frame (404 until the first map streams).
+   latest frame. Before the first frame of a session it serves the
+   cached saved map instead, so the card is not unavailable after a
+   restart; the `X-Q8-Map-Source` header says `live` or `saved`.
 4. `POST http://<add-on-host>:8111/robot/map/live/stop` when done.
 
 Home Assistant pairing: add a **Generic Camera** with Still Image URL
-`http://<add-on-host>:8111/robot/map/live-render` and leave the stream
-source empty (it is a refreshing still, not RTSP), then put the camera
-entity on a dashboard picture-entity card.
+`http://<add-on-host>:8111/robot/map/live-render` and Stream Source
+`http://<add-on-host>:8111/robot/map/live-stream` (MJPEG), frame rate
+5, then put the camera entity on a dashboard picture-entity card with
+`camera_view: live`. See "MJPEG live stream" below.
 
 ## Live-map auto-start (1.0.31)
 
@@ -95,10 +98,33 @@ observed state and action. The watcher never sends robot commands.
 
 Pair the map in Home Assistant as a **Generic Camera** (Settings →
 Devices & services → Add integration): Still Image URL
-`http://<add-on-host>:8111/robot/map/live-render`, Stream Source left
-empty, then add a Picture Entity card for that camera. Note the render
-endpoint returns 404 until the first frame of a clean arrives, so add
-the camera while a clean (or a manual live start) is running.
+`http://<add-on-host>:8111/robot/map/live-render`, Stream Source
+`http://<add-on-host>:8111/robot/map/live-stream`, frame rate 5, then
+add a Picture Entity card for that camera with `camera_view: live`.
+Before the first live frame of a session both endpoints serve the
+cached saved map, so the card shows your rooms straight away and
+switches to the live map once a clean (or a manual live start)
+streams.
+
+## MJPEG live stream (1.0.35)
+
+`GET /robot/map/live-stream` serves the live map as a multipart MJPEG
+stream at up to ~5 fps, for use as a Generic Camera **Stream Source**
+(keep `live-render` as the Still Image URL) or an MJPEG IP Camera.
+Set the Generic Camera frame rate to 5 and the dashboard
+picture-entity card to `camera_view: live`; with `camera_view: auto`
+Home Assistant only refreshes the still image about every 10 seconds.
+
+The robot itself still only pushes new map/path data roughly every
+3 seconds — that cannot be sped up. The stream sends a frame as soon
+as new data arrives and interpolates the robot icon between updates
+(clamped to one update interval, snapping on sharp turns or jumps),
+so the icon glides instead of jumping every few seconds. When idle
+it repeats the last frame as a heartbeat. Before the first live
+frame it streams the cached saved map, or a simple placeholder if
+that is unavailable too, so the camera does not go unavailable.
+Existing setups keep working unchanged; adding the Stream Source is
+optional but recommended.
 
 ## Robot icon (1.0.32)
 

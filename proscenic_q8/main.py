@@ -3,9 +3,11 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from fastapi import FastAPI, HTTPException, Response
+from fastapi.responses import StreamingResponse
 
 from services.robot_service import robot_service, RobotService
 from services.map_renderer import render_saved_map
+from services.saved_map_cache import SavedMapCache
 from services.p2p_probe import router as p2p_probe_router
 from services.p2p_signalling import router as p2p_signalling_router
 from services.mqtt_probe import capture_q8_mqtt
@@ -265,9 +267,32 @@ def api_map_live_status():
     return result
 
 
+def _fetch_saved_map_png() -> bytes:
+    """Download and render the latest saved map; never sends robot commands."""
+    binary_response = api_saved_map_image()
+    try:
+        return render_saved_map(binary_response.body)
+    except Exception as err:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Could not decode saved map: {type(err).__name__}: {err}",
+        ) from err
+
+
+# Generic Camera polls the render endpoint every few seconds, so the
+# saved-map fallback is cached instead of hitting Tuya's cloud per poll.
+_saved_map_cache = SavedMapCache(_fetch_saved_map_png)
+
+
 @app.get("/robot/map/live-render")
 def api_map_live_render():
-    """PNG of the latest live frame (rooms, path, charger, robot marker)."""
+    """PNG of the latest live frame (rooms, path, charger, robot marker).
+
+    Before the first live frame of a session (for example straight after
+    an add-on restart, while the robot is docked) this serves the cached
+    saved map instead, so the dashboard card shows the rooms rather than
+    going unavailable. The ``X-Q8-Map-Source`` header says which was used.
+    """
     from services.p2p_live import MANAGER
 
     try:
@@ -277,18 +302,64 @@ def api_map_live_render():
             status_code=422,
             detail=f"Could not decode live map frame: {type(err).__name__}: {err}",
         ) from err
-    if png is None:
+    if png is not None:
+        return Response(
+            content=png,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store", "X-Q8-Map-Source": "live"},
+        )
+    try:
+        saved_png = _saved_map_cache.get()
+    except Exception as err:
         raise HTTPException(
             status_code=404,
             detail=(
-                "No live map frame yet. POST /robot/map/live/start, then "
+                "No live map frame yet and the saved map is unavailable "
+                f"({type(err).__name__}). POST /robot/map/live/start, then "
                 "check GET /robot/map/live-status."
             ),
-        )
+        ) from err
     return Response(
-        content=png,
+        content=saved_png,
         media_type="image/png",
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store", "X-Q8-Map-Source": "saved"},
+    )
+
+
+_frame_source = None
+
+
+def _get_frame_source():
+    """MJPEG frame source over the live manager + saved-map fallback."""
+    global _frame_source
+    if _frame_source is None:
+        from services.live_stream import MapFrameSource
+        from services.p2p_live import MANAGER
+
+        _frame_source = MapFrameSource(MANAGER, _saved_map_cache)
+    return _frame_source
+
+
+@app.get("/robot/map/live-stream")
+def api_map_live_stream():
+    """MJPEG stream of the live map for Home Assistant.
+
+    Use as the Generic Camera Stream Source (keep live-render as the
+    Still Image URL) or as an MJPEG IP Camera, with ``camera_view:
+    live`` on the dashboard card. Up to ~5 fps: a new frame when the
+    robot pushes data (~every 3 s), interpolation ticks while the
+    robot icon glides between updates, and a heartbeat repeat when
+    idle. Before the first live frame it streams the cached saved
+    map, or a placeholder if that is unavailable too, so the camera
+    does not go unavailable. Same unauthenticated LAN behaviour as
+    the other endpoints; never sends robot commands.
+    """
+    from services.live_stream import MEDIA_TYPE, mjpeg_frames
+
+    return StreamingResponse(
+        mjpeg_frames(_get_frame_source()),
+        media_type=MEDIA_TYPE,
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
 
 
@@ -542,11 +613,7 @@ def api_saved_map_image():
 @app.get("/robot/map/render")
 def api_render_saved_map():
     """Return a PNG of confirmed rooms from the saved map; never sends robot commands."""
-    binary_response = api_saved_map_image()
-    try:
-        png = render_saved_map(binary_response.body)
-    except Exception as err:
-        raise HTTPException(status_code=422, detail=f"Could not decode saved map: {type(err).__name__}: {err}") from err
+    png = _fetch_saved_map_png()
     return Response(
         content=png,
         media_type="image/png",

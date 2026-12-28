@@ -6,7 +6,9 @@ nothing for this model. It provides:
 
 - **Live map** — rooms, cleaning path, charger, and a robot marker that
   faces its direction of travel, streamed over the Tuya P2P LAN
-  protocol and rendered as a PNG you can pair as a Generic Camera.
+  protocol. Served as a PNG still and as an MJPEG stream (up to
+  ~5 fps, with the robot icon interpolated between the robot's ~3 s
+  updates) you can pair as a Generic Camera.
 - **Auto-start** — the live stream starts when the robot cleans and
   stops a couple of minutes after it docks.
 - **Room cleaning, mop sequence, dock, and status** over a small HTTP
@@ -93,9 +95,16 @@ Replace `<ha-ip>` with your Home Assistant host's address.
    `http://<ha-ip>:8111/robot/map/live-render`.
    With auto-start on, this happens by itself on the next clean.
 4. **Dashboard:** add a **Generic Camera** integration with Still
-   Image URL `http://<ha-ip>:8111/robot/map/live-render` and an empty
-   Stream Source, then put the camera entity on a Picture Entity card.
-   It refreshes every few seconds while the robot moves.
+   Image URL `http://<ha-ip>:8111/robot/map/live-render` and Stream
+   Source `http://<ha-ip>:8111/robot/map/live-stream`, set the frame
+   rate to 5, then put the camera entity on a Picture Entity card
+   with `camera_view: live`. (With `camera_view: auto` Home Assistant
+   only refreshes the still about every 10 seconds.) The robot still
+   only sends new map data roughly every 3 seconds; the stream sends
+   a frame as soon as data arrives and interpolates the robot icon
+   in between, so movement looks smooth rather than steppy. Before
+   the first live frame the stream shows the cached saved map (or a
+   placeholder), so the card does not go unavailable after a restart.
 
 ## API summary
 
@@ -107,7 +116,8 @@ Replace `<ha-ip>` with your Home Assistant host's address.
 | `GET /robot/return` | Return to dock |
 | `POST /robot/map/live/start` / `stop` | Manual live-map control |
 | `GET /robot/map/live-status` | Stream stage and diagnostics |
-| `GET /robot/map/live-render` | Live map PNG (404 until first frame) |
+| `GET /robot/map/live-render` | Live map PNG (saved-map fallback before first frame) |
+| `GET /robot/map/live-stream` | Live map MJPEG stream (~5 fps, interpolated icon) |
 | `GET /robot/map/local-probe` | Read-only LAN session check |
 | `POST /robot/map/credentials/fetch` | Fetch local key + P2P password |
 | `GET /robot/map/credentials/status` | Presence only, never values |
