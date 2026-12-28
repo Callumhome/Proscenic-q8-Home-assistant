@@ -10,10 +10,12 @@ values, names, and colours are generic defaults, overridable via ROOM_LABELS.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import math
 import os
 import struct
+import threading
 from collections import defaultdict
 from typing import Any
 
@@ -222,10 +224,78 @@ def _render_rooms(grid: bytes, width: int, height: int):
     return image, bounds, scale
 
 
-def _to_png(image: Image.Image) -> bytes:
+# JPEG has no transparency; composite onto the dashboard's dark card
+# colour so the MJPEG stream matches the PNG still on a dark dashboard.
+JPEG_BACKGROUND = (24, 29, 43)
+JPEG_QUALITY = 80
+
+
+def _encode(image: Image.Image, image_format: str = "PNG") -> bytes:
     output = io.BytesIO()
-    image.save(output, format="PNG", optimize=True)
+    if image_format.upper() in ("JPEG", "JPG"):
+        background = Image.new("RGB", image.size, JPEG_BACKGROUND)
+        if image.mode == "RGBA":
+            background.paste(image, mask=image.split()[3])
+        else:
+            background.paste(image.convert("RGB"))
+        background.save(output, format="JPEG", quality=JPEG_QUALITY)
+    else:
+        image.save(output, format="PNG", optimize=True)
     return output.getvalue()
+
+
+def _to_png(image: Image.Image) -> bytes:
+    return _encode(image, "PNG")
+
+
+def png_to_jpeg(png: bytes) -> bytes:
+    """Convert a rendered PNG (e.g. the saved-map fallback) to JPEG."""
+    with Image.open(io.BytesIO(png)) as image:
+        return _encode(image.convert("RGBA"), "JPEG")
+
+
+def render_placeholder_jpeg() -> bytes:
+    """Simple 'waiting' frame so an MJPEG client stays connected.
+
+    Used before any live or saved map is available; Home Assistant then
+    shows this instead of marking the camera unavailable.
+    """
+    image = Image.new("RGBA", (640, 480), (*JPEG_BACKGROUND, 255))
+    draw = ImageDraw.Draw(image)
+    try:
+        font = ImageFont.truetype("DejaVuSans.ttf", 28)
+        small = ImageFont.truetype("DejaVuSans.ttf", 18)
+    except OSError:
+        font = small = ImageFont.load_default()
+    _draw_robot_vacuum(image, (320, 200), 56, None)
+    for text, y, fnt, fill in (
+        ("Q8 map", 292, font, (238, 238, 238, 255)),
+        ("Waiting for the first map frame...", 336, small, (170, 176, 190, 255)),
+    ):
+        box = draw.textbbox((0, 0), text, font=fnt)
+        draw.text(((640 - (box[2] - box[0])) / 2, y), text, font=fnt, fill=fill)
+    return _encode(image, "JPEG")
+
+
+# The rooms layer (per-cell loop + labels) is identical for every frame
+# of a session, and the MJPEG stream renders up to 5 fps, so cache it
+# keyed by the map bytes and configured labels. Single entry: a new map
+# (new clean / remap) simply replaces it.
+_rooms_cache_lock = threading.Lock()
+_rooms_cache: dict[str, Any] = {}
+
+
+def _render_rooms_cached(map_bytes: bytes, grid: bytes, width: int, height: int):
+    key = hashlib.sha256(map_bytes).hexdigest() + "|" + os.getenv("ROOM_LABELS", "")
+    with _rooms_cache_lock:
+        cached = _rooms_cache.get("entry")
+        if cached is not None and cached[0] == key:
+            _key, image, bounds, scale = cached
+            return image.copy(), bounds, scale
+    image, bounds, scale = _render_rooms(grid, width, height)
+    with _rooms_cache_lock:
+        _rooms_cache["entry"] = (key, image, bounds, scale)
+    return image.copy(), bounds, scale
 
 
 def _robot_heading(
@@ -299,28 +369,41 @@ def _draw_robot_vacuum(
     )
 
 
-def render_saved_map(data: bytes) -> bytes:
-    """Decode the LZ4 map grid and return a transparent PNG of confirmed rooms."""
+def render_saved_map(data: bytes, image_format: str = "PNG") -> bytes:
+    """Decode the LZ4 map grid and render the confirmed rooms.
+
+    PNG (transparent) by default; JPEG composites onto a dark background.
+    """
     header = parse_map_header(data)
     grid = _decode_grid(data, header)
-    image, _bounds, _scale = _render_rooms(grid, header["width"], header["height"])
-    return _to_png(image)
+    image, _bounds, _scale = _render_rooms_cached(
+        data, grid, header["width"], header["height"]
+    )
+    return _encode(image, image_format)
 
 
 def render_live_map(
     map_bytes: bytes,
     clean_path: bytes | None = None,
     nav_path: bytes | None = None,
+    robot_override: tuple[float, float] | None = None,
+    heading_override: tuple[float, float] | None = None,
+    image_format: str = "PNG",
 ) -> bytes:
     """Render a live frame: rooms + paths + charger + robot marker.
 
     Missing/short path files are fine (rooms + charger only). The robot
-    marker is the last on-map cleanPath point. Coordinate transform must
-    still be verified against real Q8 movement.
+    marker is the last on-map cleanPath point, unless ``robot_override``
+    (col, row in cells) is given — used for icon interpolation between
+    the robot's ~3 s updates, with ``heading_override`` as its direction.
+    ``image_format`` is "PNG" (transparent) or "JPEG" (dark background,
+    for the MJPEG stream).
     """
     header = parse_map_header(map_bytes)
     grid = _decode_grid(map_bytes, header)
-    image, bounds, scale = _render_rooms(grid, header["width"], header["height"])
+    image, bounds, scale = _render_rooms_cached(
+        map_bytes, grid, header["width"], header["height"]
+    )
     left, top = bounds[0], bounds[1]
     draw = ImageDraw.Draw(image)
 
@@ -341,11 +424,11 @@ def render_live_map(
         draw.rectangle([cx - r, cy - r, cx + r, cy + r],
                        fill=CHARGER_COLOUR, outline=(255, 255, 255, 255), width=1)
 
-    robot = robot_cell(clean_path, header)
-    if robot is not None:
-        _draw_robot_vacuum(
-            image, px(*robot), max(10, scale * 3.2),
-            _robot_heading(clean_path, header),
-        )
+    robot = robot_override if robot_override is not None else robot_cell(clean_path, header)
+    if robot is not None and 0 <= robot[0] < header["width"] and 0 <= robot[1] < header["height"]:
+        heading = heading_override
+        if heading is None:
+            heading = _robot_heading(clean_path, header)
+        _draw_robot_vacuum(image, px(*robot), max(10, scale * 3.2), heading)
 
-    return _to_png(image)
+    return _encode(image, image_format)

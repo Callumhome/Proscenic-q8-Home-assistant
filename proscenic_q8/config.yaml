@@ -1,5 +1,5 @@
 name: "Proscenic Q8 Controller"
-version: "1.0.34"
+version: "1.0.35"
 slug: "proscenic_q8_controller"
 description: "Control the Proscenic Q8 vacuum through the Tuya cloud API."
 url: "https://github.com/Callumhome/Proscenic-q8-Home-assistant"

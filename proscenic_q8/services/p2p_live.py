@@ -36,6 +36,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import queue
 import secrets
@@ -591,6 +592,54 @@ class P2PSession(threading.Thread):
                 yield name, b"".join(partial.pop(name))
 
 
+# ── robot icon interpolation ────────────────────────────────────────
+#
+# The robot pushes a new cleanPath roughly every 3 s, so the marker
+# would jump in steps. Between updates we extrapolate along the last
+# measured velocity, but conservatively: never run ahead by more than
+# one update interval, freeze at that cap, and fall back to the last
+# reported position once the data is stale. Large jumps / sharp turns
+# reset the samples in the manager, so the icon snaps instead.
+
+MAX_ROBOT_SPEED_CELLS = 10.0  # ~0.5 m/s at 5 cm/cell; faster = bad data
+STALE_AFTER_SECONDS = 6.0
+
+
+def interpolated_robot_position(
+    previous: tuple[float, float, float] | None,
+    current: tuple[float, float, float] | None,
+    now: float,
+) -> tuple[tuple[float, float], tuple[float, float] | None, bool]:
+    """Estimate the robot (col, row) at ``now`` from the last two samples.
+
+    Samples are (col, row, monotonic_time). Returns (position, heading,
+    moving): heading is the velocity direction (or None), and moving is
+    True only while extrapolation is still advancing the icon, so the
+    MJPEG stream knows when re-rendering at full rate is worthwhile.
+    """
+    if current is None:
+        raise ValueError("current sample is required")
+    col, row, sampled_at = current
+    if previous is None:
+        return (col, row), None, False
+    prev_col, prev_row, prev_at = previous
+    interval = sampled_at - prev_at
+    age = now - sampled_at
+    if interval <= 0 or age < 0:
+        return (col, row), None, False
+    vx = (col - prev_col) / interval
+    vy = (row - prev_row) / interval
+    speed = math.hypot(vx, vy)
+    if speed < 0.2 or speed > MAX_ROBOT_SPEED_CELLS:
+        return (col, row), None, False
+    if age > STALE_AFTER_SECONDS:
+        # Stream has gone quiet; trust the last reported position again
+        # rather than leaving the icon parked ahead of the robot.
+        return (col, row), (vx, vy), False
+    ahead = min(age, interval, 3.0)
+    return (col + vx * ahead, row + vy * ahead), (vx, vy), age < min(interval, 3.0)
+
+
 # ── manager (manual start/stop, status, render) ─────────────────────
 
 
@@ -609,6 +658,12 @@ class LiveMapManager:
         self._last_error: dict[str, Any] | None = None
         self._started_at: float | None = None
         self._files: dict[str, dict[str, Any]] = {}
+        # (col, row, monotonic) robot samples for icon interpolation,
+        # plus the cleanPath point count to spot a new clean starting.
+        self._robot_prev: tuple[float, float, float] | None = None
+        self._robot_current: tuple[float, float, float] | None = None
+        self._path_points: int | None = None
+        self._sampled_path_count: int | None = None
 
     # -- lifecycle ----------------------------------------------------
 
@@ -653,6 +708,9 @@ class LiveMapManager:
             self._stage = "local_connecting"
             self._last_error = None
             self._started_at = time.time()
+            self._robot_prev = self._robot_current = None
+            self._path_points = None
+            self._sampled_path_count = None
             link = LocalLink(
                 device_id,
                 device_ip.strip(),
@@ -740,6 +798,73 @@ class LiveMapManager:
                 "received_at": time.time(),
                 "count": (entry["count"] + 1) if entry else 1,
             }
+            if name in ("map.bin.stream", "cleanPath.bin.stream"):
+                self._update_robot_sample_locked()
+
+    def _update_robot_sample_locked(self) -> None:
+        """Track the robot position from the latest map + cleanPath.
+
+        Called with the lock held whenever either file updates (the path
+        can arrive before the map). Samples that would make the icon
+        glide wrongly — a new clean (path shrinks), a teleport-sized
+        jump, or a sharp turn — reset the previous sample so the icon
+        snaps to the reported position instead.
+        """
+        map_entry = self._files.get("map.bin.stream")
+        path_entry = self._files.get("cleanPath.bin.stream")
+        if not map_entry or not path_entry:
+            return
+        if path_entry["count"] == self._sampled_path_count:
+            # Only the map file refreshed; sampling the same path again
+            # would clear the velocity and make the next real path
+            # update look like a teleport. Wait for new path data.
+            return
+        self._sampled_path_count = path_entry["count"]
+        try:
+            from services.map_renderer import parse_map_header, parse_path_file, robot_cell
+
+            header = parse_map_header(map_entry["data"])
+            points = parse_path_file(path_entry["data"])
+            cell = robot_cell(path_entry["data"], header)
+        except Exception:  # noqa: BLE001 - a bad frame must not kill the stream
+            return
+        if cell is None:
+            return
+        now = time.monotonic()
+        new_clean = (
+            self._path_points is not None and len(points) < self._path_points - 5
+        )
+        self._path_points = len(points)
+        current = self._robot_current
+        if current is not None and not new_clean:
+            dx, dy = cell[0] - current[0], cell[1] - current[1]
+            distance = math.hypot(dx, dy)
+            if distance < 0.1:
+                # Same spot: refresh the timestamp so a stationary robot
+                # does not accumulate extrapolation age, keep velocity.
+                self._robot_current = (current[0], current[1], now)
+                if self._robot_prev is not None:
+                    # Stationary: drop velocity so the icon stays put.
+                    self._robot_prev = None
+                return
+            interval = now - current[2]
+            speed = distance / interval if interval > 0 else float("inf")
+            sharp_turn = False
+            if self._robot_prev is not None and distance > 0:
+                pvx = current[0] - self._robot_prev[0]
+                pvy = current[1] - self._robot_prev[1]
+                prev_len = math.hypot(pvx, pvy)
+                if prev_len > 0:
+                    cos_angle = (pvx * dx + pvy * dy) / (prev_len * distance)
+                    sharp_turn = cos_angle < 0  # >90 degrees
+            if distance > 30 or speed > MAX_ROBOT_SPEED_CELLS or sharp_turn:
+                self._robot_prev = None
+                self._robot_current = (cell[0], cell[1], now)
+                return
+            self._robot_prev = current
+        else:
+            self._robot_prev = None
+        self._robot_current = (cell[0], cell[1], now)
 
     # -- status / render ------------------------------------------------
 
@@ -785,8 +910,41 @@ class LiveMapManager:
             return None
         return None
 
-    def render_png(self) -> bytes | None:
-        """Render the latest live frame, or None if no map has streamed yet."""
+    def frame_version(self) -> tuple | None:
+        """Cheap identity of the latest streamed files, or None pre-frame.
+
+        The MJPEG stream polls this to re-render only when the robot
+        actually pushed something new (or the icon is interpolating).
+        """
+        with self._lock:
+            if "map.bin.stream" not in self._files:
+                return None
+            return tuple(
+                (name, self._files[name]["count"])
+                for name in ("map.bin.stream", "cleanPath.bin.stream", "navPath.bin.stream")
+                if name in self._files
+            )
+
+    def icon_moving(self, now: float | None = None) -> bool:
+        """True while interpolation is still advancing the robot icon."""
+        with self._lock:
+            previous, current = self._robot_prev, self._robot_current
+        if current is None:
+            return False
+        _pos, _heading, moving = interpolated_robot_position(
+            previous, current, time.monotonic() if now is None else now
+        )
+        return moving
+
+    def render_image(
+        self, image_format: str = "PNG", now: float | None = None
+    ) -> bytes | None:
+        """Render the latest live frame, or None if no map has streamed yet.
+
+        The robot icon is placed at its interpolated position for
+        ``now`` (monotonic), so both the still image and the MJPEG
+        stream show it gliding between the robot's ~3 s updates.
+        """
         with self._lock:
             map_entry = self._files.get("map.bin.stream")
             if not map_entry:
@@ -794,9 +952,30 @@ class LiveMapManager:
             map_bytes = map_entry["data"]
             clean = self._files.get("cleanPath.bin.stream", {}).get("data")
             nav = self._files.get("navPath.bin.stream", {}).get("data")
+            previous, current = self._robot_prev, self._robot_current
+        robot_override = heading_override = None
+        if current is not None:
+            robot_override, heading_override, _moving = interpolated_robot_position(
+                previous, current, time.monotonic() if now is None else now
+            )
         from services.map_renderer import render_live_map
 
-        return render_live_map(map_bytes, clean, nav)
+        return render_live_map(
+            map_bytes,
+            clean,
+            nav,
+            robot_override=robot_override,
+            heading_override=heading_override,
+            image_format=image_format,
+        )
+
+    def render_png(self) -> bytes | None:
+        """Render the latest live frame as PNG, or None pre-first-frame."""
+        return self.render_image("PNG")
+
+    def render_jpeg(self, now: float | None = None) -> bytes | None:
+        """Render the latest live frame as JPEG, or None pre-first-frame."""
+        return self.render_image("JPEG", now=now)
 
 
 MANAGER = LiveMapManager()

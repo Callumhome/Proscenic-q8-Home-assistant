@@ -29,6 +29,9 @@ The add-on exposes port 8111:
 - `GET /robot/mop`
 - `GET /robot/stop`
 - `GET /robot/status` — read-only current state, battery, fault, and basic cleaning telemetry.
+- `GET /robot/map/live-render` — live map PNG still (saved-map fallback).
+- `GET /robot/map/live-stream` — live map MJPEG stream (~5 fps) for a
+  Generic Camera Stream Source; see DOCS.md.
 
 The existing room IDs and mop command sequence are retained. The mop endpoint deliberately keeps the existing approximately 23-minute wait before sending the return-to-dock command.
 
